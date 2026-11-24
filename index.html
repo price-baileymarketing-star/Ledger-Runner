@@ -6,15 +6,13 @@
   <title>Ledger Runner | Price Bailey</title>
   <meta name="description" content="Ledger Runner – the Price Bailey arcade game. Collect financial symbols, grow your receipt, and escape through the tunnels!" />
 
-  <!-- PWA manifest (create manifest.json separately) -->
-  <link rel="manifest" href="manifest.json" />
   <meta name="theme-color" content="#0a0a0a" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black" />
 
-  <!-- Howler.js -->
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/howler/2.2.3/howler.min.js"></script>
+  <!-- Howler.js is bundled in lib/ so the game never loads code from a CDN -->
+  <script src="lib/howler.min.js"></script>
 
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -37,7 +35,8 @@
       border: 2px solid #00ff88;
       box-shadow: 0 0 30px rgba(0,255,136,0.3);
     }
-    #hint {
+    #pbk, #pbk * { touch-action: auto; }
+  #hint {
       margin-top: 10px;
       color: #444;
       font-size: 13px;
@@ -45,12 +44,18 @@
       letter-spacing: 0.05em;
     }
   </style>
+<link rel="icon" href="assets/pb-box-logo.jpg">
 </head>
 <body>
 
 <canvas id="gameCanvas"></canvas>
 <div id="hint">Tap left or right · Collect symbols · Use tunnels to wrap · Walls = death</div>
 
+<script src="lib/mqtt.min.js"></script>
+<script src="lib/qrcode.js"></script>
+<script src="lib/link.js"></script>
+<script src="lib/hubspot.js"></script>
+<script src="lib/screen-kit.js"></script>
 <script>
 /* ============================================================
    LEDGER RUNNER — v2 (with timer, L/R-only controls, logo)
@@ -98,11 +103,7 @@ const TX_LINES = [
 // Tries multiple URL patterns in sequence. crossOrigin is intentionally NOT set,
 // because we only need to DRAW the image (not read pixel data), and setting it
 // causes loads to fail when GitHub's CORS headers don't cooperate.
-const LOGO_URLS = [
-  "https://raw.githubusercontent.com/price-baileymarketing-star/Ledger-Runner/main/PB%20Box%20Logo.jpg",
-  "https://github.com/price-baileymarketing-star/Ledger-Runner/raw/main/PB%20Box%20Logo.jpg",
-  "https://github.com/price-baileymarketing-star/Ledger-Runner/blob/main/PB%20Box%20Logo.jpg?raw=true"
-];
+const LOGO_URLS = ["assets/pb-box-logo.jpg"];   // local copy, replace the file to change the logo
 const pbLogo = new Image();
 let logoLoaded = false;
 let logoAttempt = 0;
@@ -186,7 +187,8 @@ let state = {
   endReason: null,          // "crash" | "timeout"
 };
 
-function startGame() {
+function startGame() { PBScreen.requestStart(); }   // every old start trigger lands here
+function beginRun() {
   unlockAudio();
   const snake = initSnake();
   state = {
@@ -211,11 +213,14 @@ function endGame(reason) {
   state.phase = "dead";
   state.endReason = reason;
   play("sfxGameOver");
+  PBScreen.ended({ sc: state.score,
+    ttl: reason === "timeout" ? "Time's up" : "Return complete",
+    msg: "The ledger has been balanced. Receipt length " + state.length + ". Talk to Price Bailey about balancing yours." });
 }
 
 // ─── TICK ────────────────────────────────────────────────────
 function tick() {
-  if (state.phase !== "playing") return;
+  if (state.phase !== "playing" || PBScreen.paused) return;
 
   // Wall-clock countdown (frame-rate independent)
   const elapsed = (performance.now() - state.startTimestamp) / 1000;
@@ -630,78 +635,7 @@ function drawStart() {
   ctx.fillText("TAP or press any key to start",W/2,H/2+78+HEADER_H);
 }
 
-// ─── ENQUIRY FORM (lead capture) ─────────────────────────────
-// Passes the final score + this game's URL as WPForms prefill params (same tab),
-// matching the Control Freak reference implementation.
-const FORM_BASE     = "https://www.pricebailey.co.uk/enquiry-form/game/";
-const SCORE_FIELD   = "wpf72332_23";  // score field
-const GAMEURL_FIELD = "wpf72332_31";  // Game_URL field (field id 31, from the form source)
-const GAME_URL      = "https://price-baileymarketing-star.github.io/Ledger-Runner/"; 
-
-function openEnquiryForm() {
-  const params = new URLSearchParams();
-  params.set(SCORE_FIELD, Math.max(0, state.score));
-  params.set(GAMEURL_FIELD, GAME_URL);
-  window.location.href = FORM_BASE + "?" + params.toString(); // same tab
-}
-
-// End-screen button rectangles, shared by the renderer and the hit-testers so
-// the drawn buttons and the tappable areas can never drift apart.
-function deadButtons() {
-  return {
-    form:    { x: W/2 - 150, y: H/2 + 46  + HEADER_H, w: 300, h: 48 }, // main CTA
-    restart: { x: W/2 - 70,  y: H/2 + 104 + HEADER_H, w: 140, h: 34 }, // secondary
-  };
-}
-function hitDeadButton(cx, cy) {
-  const b = deadButtons();
-  const inside = r => cx >= r.x && cx <= r.x + r.w && cy >= r.y && cy <= r.y + r.h;
-  if (inside(b.form))    return "form";
-  if (inside(b.restart)) return "restart";
-  return null;
-}
-
-function drawDead() {
-  ctx.fillStyle="rgba(0,0,0,0.75)"; ctx.fillRect(0,HEADER_H,W,H);
-
-  drawLogo(W/2, H/2 - 165 + HEADER_H, 72);
-
-  ctx.fillStyle="#0d1117"; ctx.strokeStyle="#ff4444"; ctx.lineWidth=2;
-  ctx.beginPath(); ctx.roundRect(W/2-190,H/2-95+HEADER_H,380,262,8); ctx.fill(); ctx.stroke();
-
-  ctx.fillStyle = state.endReason === "timeout" ? "#ffdd00" : "#ff4444";
-  ctx.font="bold 28px 'Courier New',monospace"; ctx.textAlign="center";
-  ctx.fillText("RETURN COMPLETE",W/2,H/2-55+HEADER_H);
-
-  ctx.fillStyle="#888"; ctx.font="14px 'Courier New',monospace";
-  ctx.fillText("The ledger has been balanced.",W/2,H/2-25+HEADER_H);
-
-  ctx.fillStyle="#00ff88"; ctx.font="bold 20px 'Courier New',monospace";
-  ctx.fillText(`FINAL SCORE: ${state.score.toLocaleString()}`,W/2,H/2+2+HEADER_H);
-  ctx.fillStyle="#ffdd00"; ctx.font="14px 'Courier New',monospace";
-  ctx.fillText(`Receipt Length: ${state.length}`,W/2,H/2+26+HEADER_H);
-
-  const btns = deadButtons();
-  ctx.textBaseline = "middle";
-
-  // MAIN CTA: Leave your details (opens the enquiry form)
-  ctx.save();
-  ctx.shadowColor = "rgba(0,255,136,0.5)"; ctx.shadowBlur = 16;
-  ctx.fillStyle = "#00ff88";
-  ctx.beginPath(); ctx.roundRect(btns.form.x, btns.form.y, btns.form.w, btns.form.h, 8); ctx.fill();
-  ctx.restore();
-  ctx.fillStyle = "#0a0a0a"; ctx.font = "bold 17px 'Courier New',monospace"; ctx.textAlign = "center";
-  ctx.fillText("LEAVE YOUR DETAILS →", btns.form.x + btns.form.w/2, btns.form.y + btns.form.h/2);
-
-  // SECONDARY: Restart (smaller, outlined)
-  ctx.fillStyle = "rgba(0,255,136,0.06)";
-  ctx.strokeStyle = "rgba(0,255,136,0.5)"; ctx.lineWidth = 1.5;
-  ctx.beginPath(); ctx.roundRect(btns.restart.x, btns.restart.y, btns.restart.w, btns.restart.h, 6); ctx.fill(); ctx.stroke();
-  ctx.fillStyle = "#88ffbb"; ctx.font = "bold 13px 'Courier New',monospace";
-  ctx.fillText("RESTART", btns.restart.x + btns.restart.w/2, btns.restart.y + btns.restart.h/2);
-
-  ctx.textBaseline = "alphabetic";
-}
+// Lead capture is handled by lib/screen-kit.js and lib/hubspot.js (see the two-screen setup at the end of this script).
 
 let tapRipples = [];
 
@@ -796,9 +730,7 @@ function render() {
   ctx.restore();
   drawHeader(state.score, state.length, state.timeLeft);
 
-  if(state.phase==="start") drawStart();
-  if(state.phase==="dead")  drawDead();
-  if(state.phase==="playing") drawTouchHints();
+  if(state.phase==="playing" && PBScreen.mode==="screen") drawTouchHints();   // tap zones only when played on this screen
 
   drawTapRipples();
 
@@ -811,7 +743,8 @@ setInterval(tick, 120);
 
 // ─── KEYBOARD INPUT (absolute directions for desktop) ────────
 document.addEventListener("keydown", e => {
-  if(state.phase==="start"||state.phase==="dead"){ startGame(); return; }
+  if(state.phase==="start"){ startGame(); return; }
+  if(state.phase!=="playing" || PBScreen.mode!=="screen") return;
   if(e.key==="ArrowUp"    && state.dir.y!== 1) state.nextDir={x:0,y:-1};
   if(e.key==="ArrowDown"  && state.dir.y!==-1) state.nextDir={x:0,y: 1};
   if(e.key==="ArrowLeft"  && state.dir.x!== 1) state.nextDir={x:-1,y:0};
@@ -828,20 +761,7 @@ canvas.addEventListener("touchstart", e => {
 canvas.addEventListener("touchend", e => {
   e.preventDefault();
 
-  // End screen: tap the drawn buttons (form is main, restart is secondary)
-  if (state.phase === "dead") {
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = W/rect.width, scaleY = (H+HEADER_H)/rect.height;
-    const cx = (e.changedTouches[0].clientX - rect.left) * scaleX;
-    const cy = (e.changedTouches[0].clientY - rect.top)  * scaleY;
-    const hit = hitDeadButton(cx, cy);
-    if (hit === "form")    openEnquiryForm();
-    else if (hit === "restart") startGame();
-    state.touchStart = null;
-    return;
-  }
-
-  if(!state.touchStart||state.phase!=="playing") return;
+  if(!state.touchStart||state.phase!=="playing"||PBScreen.mode!=="screen") return;
   const dx=e.changedTouches[0].clientX-state.touchStart.x;
   const dy=e.changedTouches[0].clientY-state.touchStart.y;
   const ax=Math.abs(dx), ay=Math.abs(dy);
@@ -878,14 +798,7 @@ canvas.addEventListener("click", e => {
   const cx=(e.clientX-rect.left)*scaleX;
   const cy=(e.clientY-rect.top)*scaleY;
 
-  if(state.phase==="dead"){
-    const hit = hitDeadButton(cx, cy);
-    if (hit === "form")    openEnquiryForm();
-    else if (hit === "restart") startGame();
-    return;
-  }
-
-  if(state.phase==="playing"){
+  if(state.phase==="playing" && PBScreen.mode==="screen"){
     if (cx < W/2) state.nextDir = turnLeft(state.dir);
     else          state.nextDir = turnRight(state.dir);
     tapRipples.push({ x: cx, y: cy, life: 24, maxLife: 24 });
@@ -896,6 +809,35 @@ canvas.addEventListener("click", e => {
 state.food = initFood(state.snake);
 initSounds();
 render();
+
+/* ---- Two-screen setup: QR code, details form, phone controller, end screen ----
+   Event name and consent wording live in lib/hubspot.js. Timings live in lib/screen-kit.js. */
+PBScreen.init({
+  logo: 'assets/pb-box-logo.jpg',
+  title: 'Ledger Runner',
+  tagline: 'The Price Bailey arcade game',
+  blurb: 'Collect financial symbols, grow your receipt and balance the ledger.',
+  titleExtraHtml: '<p>1. Your receipt runs on its own. <b>Turn left or right</b> to steer.</p>' +
+    '<p>2. Collect symbols to score. The <b>graph</b> is worth 50.</p>' +
+    '<p>3. Use the <b>escape tunnels</b> in the middle of the side walls to wrap round.</p>' +
+    '<p>4. Hit a wall elsewhere or your own receipt and the run ends.</p>' +
+    '<p>5. You have ' + GAME_DURATION + ' seconds. Score as high as you can.</p>',
+  hint: 'Steer from your phone, or play here with the arrow keys or by tapping left and right.',
+  scoreLabel: 'Score',
+  theme: { bg1: '#05110c', bg2: '#0d1f17', text: '#e8fff3', dim: '#7fb59a', accent: '#00ff88', accent2: '#ffdd00', warn: '#ff6644',
+           btnText: '#04140c', font: '"Courier New", monospace', titleBg: 'rgba(5,17,12,.88)' },
+  titleDrift: true,
+  start: function () { beginRun(); },
+  hud: function () { return { sc: state.score, ln: Math.ceil(state.timeLeft) + 's  |  Receipt ' + state.length }; },
+  press: function (k) {                        // buttons from the phone: relative turns
+    if (state.phase !== 'playing') return;
+    if (k === 'L') state.nextDir = turnLeft(state.dir);
+    if (k === 'R') state.nextDir = turnRight(state.dir);
+  },
+  release: function () {},
+  pause: function (on, gap) { if (!on) state.startTimestamp += gap; },   // keep the countdown fair after a phone drop
+  unlockAudio: function () { unlockAudio(); }
+});
 </script>
 </body>
 </html>
